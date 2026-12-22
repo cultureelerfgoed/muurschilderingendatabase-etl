@@ -7,14 +7,15 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 import uritools
-from rdflib import RDF, Graph, URIRef
+from rdflib import Graph, URIRef
 import rdflib.namespace as ns_module
-from rdflib.namespace import SDO
+from rdflib.namespace import SDO, RDF, DCTERMS
 from rdflib.plugins.parsers.notation3 import BadSyntax
 
 # --- Configuration ---
 TARGET_FILEPATH = os.getenv('TARGET_FILEPATH', 'api-export.ttl')
 BASE_URI = os.getenv('BASE_URI', 'https://muurschilderingendatabase.nl/')
+PID_BASE_URI = 'https://id.mudb.nl'
 OUTPUT_FILE_FORMAT = os.getenv('OUTPUT_FILE_FORMAT', 'ttl')
 GRAPH_ID = os.getenv('GRAPH_ID', 'default')
 ENCODING = os.getenv('ENCODING', 'utf-8')
@@ -110,12 +111,12 @@ def build_session() -> requests.Session:
     session.mount("http://", HTTPAdapter(max_retries=retry))
     return session
 
-def enrich_with_rijksmonument_data(graph: Graph):
+def enrich_with_rijksmonument_data(graph: Graph, property: URIRef):
     """Enrich graph with Rijksmonument data."""
     # Every rijksmonumentnummer is looked up once, however often it occurs.
     # Remember which resources use a number, to report numbers that yield nothing.
     items_by_number: dict[str, set] = {}
-    for subj, obj in graph.subject_objects(CEO_RIJKSMONUMENTNUMMER):
+    for subj, obj in graph.subject_objects(property):
         items_by_number.setdefault(str(obj), set()).add(str(subj))
     numbers = sorted(items_by_number)
     logger.info('Looking up %i unique rijksmonumentnummers.', len(numbers))
@@ -189,6 +190,24 @@ def save_graph(graph: Graph, filepath: str, format: str) -> None:
     )
     logger.info("Wrote %s to %s", f"{os.path.getsize(filepath)} bytes", filepath)
 
+def replace_all_uri(g: Graph, q: URIRef, re: URIRef):
+    print(f'replacing {q} with {re}')
+    for s, p, o in g.triples((q, None, None)):
+        g.remove((s, p, o))
+        g.add((re, p, o))
+    for s, p, o in g.triples((None, None, q)):
+        g.remove((s, p, o))
+        g.add((s, p, re))
+
+def bulk_replace_type_with_property(graph: Graph, type: URIRef, property: URIRef): 
+    for s, p, o in graph.triples((None, RDF.type, type)):
+        try:
+            rm_id = str(next(graph.objects(s, property))).strip()
+            if rm_id != None and rm_id != '' and rm_id != 'UNKNOWN':
+                replace_all_uri(graph, s, URIRef(f'{PID_BASE_URI}/{rm_id}'))
+        except StopIteration as si:
+            print(si)
+
 # --- Main Workflow ---
 def main():
     # 1. Load mapping & filter
@@ -200,10 +219,14 @@ def main():
     graph = load_graph(TARGET_FILEPATH, OUTPUT_FILE_FORMAT)
 
     # 3. Enrich data
-    enrich_with_rijksmonument_data(graph)
+    enrich_with_rijksmonument_data(graph, CEO_RIJKSMONUMENTNUMMER)
 
     # 4. Apply mappings
     apply_mapping(graph, mapping)
+
+    # 4.1 Replace
+    bulk_replace_type_with_property(graph, SDO.Painting, DCTERMS.identifier)
+    bulk_replace_type_with_property(graph, URIRef('https://www.goudatijdmachine.nl/def#Gebouw'), DCTERMS.identifier)
 
     # 5. Apply filter
     apply_filter(graph, filterlist)
